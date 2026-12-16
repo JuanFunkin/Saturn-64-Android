@@ -4,6 +4,29 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdbool.h>
+#ifdef __ANDROID__
+#include <time.h>
+// Passive performance counters (printed to the log only when a second is slow): time spent binding/importing textures.
+static double perf_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
+static double perf_bind_ms = 0, perf_import_ms = 0, perf_report_at = 0;
+static int perf_binds = 0, perf_imports = 0;
+static void perf_report(void) {
+    double now = perf_now_ms();
+    if (perf_report_at == 0) perf_report_at = now;
+    if (now - perf_report_at >= 1000.0) {
+        if (perf_bind_ms + perf_import_ms > 40.0)
+            printf("perf: saturn_bind_texture %.0f ms (%d calls), import_texture %.0f ms (%d calls) in the last second\n",
+                   perf_bind_ms, perf_binds, perf_import_ms, perf_imports);
+        perf_bind_ms = perf_import_ms = 0;
+        perf_binds = perf_imports = 0;
+        perf_report_at = now;
+    }
+}
+#endif
 #include <assert.h>
 
 #ifndef _LANGUAGE_C
@@ -611,7 +634,19 @@ bool preload_texture(void *user, const char *path) {
 
 #endif // EXTERNAL_DATA
 
+static void import_texture_impl(int tile);
 static void import_texture(int tile) {
+#ifdef __ANDROID__
+    double perf_t0 = perf_now_ms();
+    import_texture_impl(tile);
+    perf_import_ms += perf_now_ms() - perf_t0;
+    perf_imports++;
+#else
+    import_texture_impl(tile);
+#endif
+}
+
+static void import_texture_impl(int tile) {
     extern s32 dynos_gfx_import_texture(void **output, void *ptr, s32 tile, void *grapi, void **hashmap, void *pool, s32 *poolpos, s32 poolsize);
     if (dynos_gfx_import_texture((void **) &rendering_state.textures[tile], (void *) rdp.loaded_texture[tile].addr, tile, gfx_rapi, (void **) gfx_texture_cache.hashmap, (void *) gfx_texture_cache.pool, (int *) &gfx_texture_cache.pool_pos, MAX_CACHED_TEXTURES)) { return; }
     uint8_t fmt = rdp.texture_tile.fmt;
@@ -1068,10 +1103,7 @@ static void gfx_sp_vertex(size_t n_vertices, size_t dest_index, const Vtx *verti
     }
 }
 
-static void gfx_sp_tri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx) {
-    struct LoadedVertex *v1 = &rsp.loaded_vertices[vtx1_idx];
-    struct LoadedVertex *v2 = &rsp.loaded_vertices[vtx2_idx];
-    struct LoadedVertex *v3 = &rsp.loaded_vertices[vtx3_idx];
+static void gfx_sp_tri1_draw(struct LoadedVertex *v1, struct LoadedVertex *v2, struct LoadedVertex *v3) {
     struct LoadedVertex *v_arr[3] = {v1, v2, v3};
     
     //if (rand()%2) return;
@@ -1285,6 +1317,61 @@ static void gfx_sp_tri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx) {
     }
 }
 
+#ifdef __ANDROID__
+static struct LoadedVertex gfx_lerp_vertex(const struct LoadedVertex *a, const struct LoadedVertex *b, float t) {
+    struct LoadedVertex r;
+    r.x = a->x + (b->x - a->x) * t;
+    r.y = a->y + (b->y - a->y) * t;
+    r.z = a->z + (b->z - a->z) * t;
+    r.w = a->w + (b->w - a->w) * t;
+    r.u = a->u + (b->u - a->u) * t;
+    r.v = a->v + (b->v - a->v) * t;
+    r.color.r = (uint8_t)(a->color.r + (b->color.r - a->color.r) * t + 0.5f);
+    r.color.g = (uint8_t)(a->color.g + (b->color.g - a->color.g) * t + 0.5f);
+    r.color.b = (uint8_t)(a->color.b + (b->color.b - a->color.b) * t + 0.5f);
+    r.color.a = (uint8_t)(a->color.a + (b->color.a - a->color.a) * t + 0.5f);
+    r.clip_rej = 0;
+    if (r.x < -r.w) r.clip_rej |= 1;
+    if (r.x > r.w) r.clip_rej |= 2;
+    if (r.y < -r.w) r.clip_rej |= 4;
+    if (r.y > r.w) r.clip_rej |= 8;
+    if (r.z < -r.w) r.clip_rej |= 16;
+    if (r.z > r.w) r.clip_rej |= 32;
+    return r;
+}
+#endif
+
+static void gfx_sp_tri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx) {
+    struct LoadedVertex *v1 = &rsp.loaded_vertices[vtx1_idx];
+    struct LoadedVertex *v2 = &rsp.loaded_vertices[vtx2_idx];
+    struct LoadedVertex *v3 = &rsp.loaded_vertices[vtx3_idx];
+#ifdef __ANDROID__
+    // Mobile GPUs can draw garbage (huge stretched polygons) when a triangle crosses the camera's near plane, e.g. a
+    // foot that comes very close to the camera. Clip against the near plane (z >= -w) here, on the CPU.
+    {
+        float d[3] = { v1->z + v1->w, v2->z + v2->w, v3->z + v3->w };
+        if (d[0] < 0.f || d[1] < 0.f || d[2] < 0.f) {
+            if (d[0] < 0.f && d[1] < 0.f && d[2] < 0.f) return;   // completely behind the near plane
+            struct LoadedVertex in[3] = { *v1, *v2, *v3 };
+            struct LoadedVertex out[4];
+            int n = 0;
+            for (int i = 0; i < 3; i++) {
+                int j = (i + 1) % 3;
+                if (d[i] >= 0.f) out[n++] = in[i];
+                if ((d[i] >= 0.f) != (d[j] >= 0.f)) {
+                    float t = d[i] / (d[i] - d[j]);
+                    out[n++] = gfx_lerp_vertex(&in[i], &in[j], t);
+                }
+            }
+            if (n >= 3) gfx_sp_tri1_draw(&out[0], &out[1], &out[2]);
+            if (n == 4) gfx_sp_tri1_draw(&out[0], &out[2], &out[3]);
+            return;
+        }
+    }
+#endif
+    gfx_sp_tri1_draw(v1, v2, v3);
+}
+
 static void gfx_sp_geometry_mode(uint32_t clear, uint32_t set) {
     rsp.geometry_mode &= ~clear;
     rsp.geometry_mode |= set;
@@ -1381,7 +1468,15 @@ static void gfx_dp_set_scissor(uint32_t mode, uint32_t ulx, uint32_t uly, uint32
 }
 
 static void gfx_dp_set_texture_image(uint32_t format, uint32_t size, uint32_t width, const void* addr) {
+#ifdef __ANDROID__
+    double perf_t0 = perf_now_ms();
     rdp.texture_to_load.addr = saturn_bind_texture(addr);
+    perf_bind_ms += perf_now_ms() - perf_t0;
+    perf_binds++;
+    perf_report();
+#else
+    rdp.texture_to_load.addr = saturn_bind_texture(addr);
+#endif
     rdp.texture_to_load.siz = size;
 }
 
